@@ -120,6 +120,7 @@
     <Reference Include="System.Xml" />
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="account.cpp" />
     <ClCompile Include="enemy.cpp" />
     <ClCompile Include="Form1.cpp" />
     <ClCompile Include="level.cpp" />
@@ -128,6 +129,7 @@
     <ClCompile Include="weapon.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="account.h" />
     <ClInclude Include="enemy.h" />
     <ClInclude Include="Form1.h">
       <FileType>CppForm</FileType>

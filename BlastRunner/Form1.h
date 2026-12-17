@@ -4,6 +4,7 @@
 #include "weapon.h"
 #include "enemy.h"
 #include "level.h"
+#include "account.h"
 
 namespace BlastRunner {
 
@@ -20,14 +21,25 @@ namespace BlastRunner {
 	const int LEVEL_COUNT = 2;
 
 	// which screen is shown
-	enum { SCREEN_TITLE = 0, SCREEN_CONTROLS = 1, SCREEN_SELECT = 2, SCREEN_GAME = 3 };
-	const int MENU_COUNT = 3;   // START, CONTROLS, EXIT
+	enum { SCREEN_TITLE = 0, SCREEN_CONTROLS = 1, SCREEN_SELECT = 2, SCREEN_GAME = 3,
+	       SCREEN_LOGIN = 4, SCREEN_RANKING = 5 };
+	const int MENU_COUNT = 5;   // START, RANKING, CONTROLS, LOG OUT, EXIT
+	const int RANK_ROWS = 10;   // names shown on the ranking screen
+
+	// login screen: what has the keyboard focus
+	enum { FIELD_NAME = 0, FIELD_PASS = 1, FIELD_CONFIRM = 2, FIELD_BUTTON = 3 };
 
 	// horror effect (drawing only, no change to the game rules)
 	const float DARK_MAX = 0.95f;      // how dark the screen gets
 	const float DARK_IN = 0.15f;       // lights go out quickly ...
 	const float DARK_OUT = 0.04f;      // ... and come back slowly
 	const float DARK_HOLD = 0.6f;      // seconds of darkness after the attack ends
+	// player pictures (sprites folder): drawn 32 x 32, feet on the bottom row, facing right
+	const int SPRITE_SIZE = 32;
+	const int HAND_X = 22;      // where the gun starts in the 32 x 32 picture
+	const int HAND_Y = 17;      // height of the middle of the gun
+	const int MAX_RUN_FRAMES = 4;
+
 	const int LIGHT_POINTS = 90;       // rays cast from the player for the light (DDA)
 
 	public ref class Form1 : public System::Windows::Forms::Form
@@ -73,6 +85,19 @@ namespace BlastRunner {
 		int frameCount;             // used for blinking text
 		bool clearRecorded;
 		array<String^>^ menuNames;
+
+		// ---------- accounts ----------
+		String^ inputName;          // text typed on the login screen
+		String^ inputPass;
+		String^ inputConfirm;
+		int loginMode;              // 0 = log in, 1 = create account
+		int loginFocus;             // FIELD_NAME, FIELD_PASS, FIELD_CONFIRM or FIELD_BUTTON
+		String^ loginMessage;
+		bool loginError;
+		int currentAccount;         // index in accounts, -1 = nobody logged in
+		String^ saveFile;           // save_<name>.dat of the account
+		int rankingLevel;           // level shown on the ranking screen
+		int lastWorldRank;          // rank among all accounts after the last clear
 		array<String^>^ levelNames;
 
 		// ---------- horror effect ----------
@@ -92,6 +117,15 @@ namespace BlastRunner {
 		Pen^ seePen;
 		Pen^ blockedPen;
 		array<String^>^ weaponNames;
+
+		// ---------- player pictures (null = not found, the old shapes are drawn) ----------
+		Bitmap^ idleRight;   Bitmap^ idleLeft;
+		Bitmap^ jumpRight;   Bitmap^ jumpLeft;
+		array<Bitmap^>^ runRight;
+		array<Bitmap^>^ runLeft;
+		int runCount;
+		array<Bitmap^>^ gunRight;   // index = PISTOL, SHOTGUN, MACHINE_GUN
+		array<Bitmap^>^ gunLeft;
 
 #pragma region Windows Form Designer generated code
 		void InitializeComponent(void)
@@ -117,6 +151,7 @@ namespace BlastRunner {
 
 			this->KeyDown += gcnew KeyEventHandler(this, &Form1::Form1_KeyDown);
 			this->KeyUp += gcnew KeyEventHandler(this, &Form1::Form1_KeyUp);
+			this->KeyPress += gcnew KeyPressEventHandler(this, &Form1::Form1_KeyPress);
 			this->Paint += gcnew PaintEventHandler(this, &Form1::Form1_Paint);
 			this->MouseMove += gcnew MouseEventHandler(this, &Form1::Form1_MouseMove);
 			this->MouseClick += gcnew MouseEventHandler(this, &Form1::Form1_MouseClick);
@@ -133,11 +168,22 @@ namespace BlastRunner {
 			blockedPen = gcnew Pen(Color::Red, 2.0f);
 			blockedPen->DashStyle = System::Drawing::Drawing2D::DashStyle::Dash;
 			weaponNames = gcnew array<String^> { "Pistol", "Shotgun", "Machine gun" };
+			LoadPlayerSprites();
 
-			menuNames = gcnew array<String^> { "START", "CONTROLS", "EXIT" };
+			menuNames = gcnew array<String^> { "START", "RANKING", "CONTROLS", "LOG OUT", "EXIT" };
 			levelNames = gcnew array<String^> { "Weapons and Enemies", "The Boss" };
-			// unlocked levels, best times and carried weapons from save.dat
-			LoadProgress(&progress, "save.dat");
+			// accounts; the progress is loaded when somebody logs in
+			LoadAccounts("accounts.dat");
+			ResetProgress(&progress);
+			currentAccount = -1;
+			saveFile = "";
+			inputName = inputPass = inputConfirm = "";
+			loginMode = 0;
+			loginFocus = FIELD_NAME;
+			loginMessage = "";
+			loginError = false;
+			rankingLevel = 0;
+			lastWorldRank = 0;
 
 			keyLeft = keyRight = keyJump = keyShoot = false;
 			jumpTap = shootTap = false;
@@ -145,7 +191,7 @@ namespace BlastRunner {
 			showAlgo = false;
 			lastRank = 0;
 			cameraX = 0;
-			screen = SCREEN_TITLE;
+			screen = SCREEN_LOGIN;      // the game starts with the login screen
 			menuIndex = 0;
 			selectIndex = 0;
 			currentLevel = 0;
@@ -209,7 +255,13 @@ namespace BlastRunner {
 					clearRecorded = true;
 					// best time, unlock the next level, carry the weapons, then save
 					lastRank = RecordClear(&progress, currentLevel, level.levelTime, &weapons);
-					SaveProgress(&progress, "save.dat");
+					char file[64];
+					ToNative(saveFile, file, 64);
+					SaveProgress(&progress, file);
+					// the account's best time for the ranking
+					UpdateBest(currentAccount, currentLevel, level.levelTime);
+					SaveAccounts("accounts.dat");
+					lastWorldRank = RankOf(currentAccount, currentLevel);
 				}
 				return;
 			}
@@ -309,6 +361,7 @@ namespace BlastRunner {
 			currentLevel = n;
 			cameraX = 0;
 			clearRecorded = false;
+			lastWorldRank = 0;
 			darkness = 0;
 			darkHold = 0;
 			keyLeft = keyRight = keyJump = keyShoot = false;
@@ -320,8 +373,138 @@ namespace BlastRunner {
 		void ChooseMenu(int i)
 		{
 			if (i == 0) screen = SCREEN_SELECT;
-			if (i == 1) screen = SCREEN_CONTROLS;
-			if (i == 2) this->Close();
+			if (i == 1) { screen = SCREEN_RANKING; rankingLevel = 0; }
+			if (i == 2) screen = SCREEN_CONTROLS;
+			if (i == 3) LogOut();
+			if (i == 4) this->Close();
+		}
+
+		// =====================================================
+		// accounts
+		// =====================================================
+		// names and passwords are plain ASCII, so a String^ can be copied char by char
+		static void ToNative(String^ s, char* buf, int size)
+		{
+			int n = 0;
+			for (int i = 0; i < s->Length && n < size - 1; i++) {
+				wchar_t c = s[i];
+				buf[n++] = (c < 128) ? (char)c : '?';
+			}
+			buf[n] = '\0';
+		}
+
+		int LastLoginField()
+		{
+			return (loginMode == 0) ? FIELD_PASS : FIELD_CONFIRM;
+		}
+
+		void NextLoginField(int step)
+		{
+			// order: name, password, (confirm,) button
+			do {
+				loginFocus = (loginFocus + step + 4) % 4;
+			} while (loginMode == 0 && loginFocus == FIELD_CONFIRM);
+		}
+
+		void SetLoginMode(int mode)
+		{
+			loginMode = mode;
+			inputPass = inputConfirm = "";
+			loginMessage = "";
+			if (loginFocus == FIELD_CONFIRM && mode == 0) loginFocus = FIELD_PASS;
+		}
+
+		String^ FieldText(int f)
+		{
+			if (f == FIELD_NAME) return inputName;
+			if (f == FIELD_PASS) return inputPass;
+			return inputConfirm;
+		}
+
+		void SubmitLogin()
+		{
+			char name[32], pass[32];
+			ToNative(inputName, name, 32);
+			ToNative(inputPass, pass, 32);
+			loginError = true;
+
+			if (loginMode == 0) {
+				if (inputName->Length == 0 || inputPass->Length == 0) {
+					loginMessage = "Please type your name and password.";
+					return;
+				}
+				int idx = LogIn(name, pass);
+				if (idx < 0) {
+					loginMessage = "Wrong name or password.";
+					inputPass = "";
+					loginFocus = FIELD_PASS;
+					return;
+				}
+				EnterAccount(idx);
+				return;
+			}
+
+			// create a new account
+			if (!inputPass->Equals(inputConfirm)) {
+				loginMessage = "The two passwords are not the same.";
+				inputConfirm = "";
+				loginFocus = FIELD_CONFIRM;
+				return;
+			}
+			int idx = -1;
+			int result = CreateAccount(name, pass, &idx);
+			switch (result) {
+			case ACC_BAD_NAME:     loginMessage = "Name: 3-12 letters, digits or _";        loginFocus = FIELD_NAME; return;
+			case ACC_NAME_TAKEN:   loginMessage = "This name is already taken.";            loginFocus = FIELD_NAME; return;
+			case ACC_BAD_PASSWORD: loginMessage = "Password: 4-20 characters, no spaces";  loginFocus = FIELD_PASS; return;
+			case ACC_FULL:         loginMessage = "Too many accounts on this computer.";                            return;
+			}
+			SaveAccounts("accounts.dat");
+			EnterAccount(idx);
+		}
+
+		void EnterAccount(int idx)
+		{
+			currentAccount = idx;
+			// every account has its own save file: unlocked levels, top 5 times, weapons
+			saveFile = String::Format("save_{0}.dat", gcnew String(accounts[idx].name));
+			char file[64];
+			ToNative(saveFile, file, 64);
+			LoadProgress(&progress, file);
+
+			inputPass = inputConfirm = "";
+			loginMessage = "";
+			loginError = false;
+			menuIndex = 0;
+			selectIndex = 0;
+			screen = SCREEN_TITLE;
+		}
+
+		void LogOut()
+		{
+			currentAccount = -1;
+			ResetProgress(&progress);
+			inputName = inputPass = inputConfirm = "";
+			loginMode = 0;
+			loginFocus = FIELD_NAME;
+			loginMessage = "";
+			screen = SCREEN_LOGIN;
+		}
+
+		// positions on the login screen
+		System::Drawing::Rectangle LoginTabRect(int mode)
+		{
+			return System::Drawing::Rectangle(SCREEN_W / 2 - 200 + mode * 205, 125, 195, 36);
+		}
+
+		System::Drawing::Rectangle LoginFieldRect(int f)
+		{
+			return System::Drawing::Rectangle(SCREEN_W / 2 - 60, 185 + f * 52, 260, 34);
+		}
+
+		System::Drawing::Rectangle LoginButtonRect()
+		{
+			return System::Drawing::Rectangle(SCREEN_W / 2 - 100, (loginMode == 0) ? 295 : 347, 200, 42);
 		}
 
 		void ChooseLevel(int n)
@@ -332,7 +515,7 @@ namespace BlastRunner {
 		// position of the buttons on the title screen and the level cards
 		System::Drawing::Rectangle MenuRect(int i)
 		{
-			return System::Drawing::Rectangle(SCREEN_W / 2 - 120, 230 + i * 62, 240, 46);
+			return System::Drawing::Rectangle(SCREEN_W / 2 - 120, 185 + i * 52, 240, 42);
 		}
 
 		System::Drawing::Rectangle LevelRect(int n)
@@ -351,6 +534,20 @@ namespace BlastRunner {
 				if (key == Keys::Enter) ChooseMenu(menuIndex);
 			}
 			else if (screen == SCREEN_CONTROLS) {
+				if (key == Keys::Enter || key == Keys::Escape) screen = SCREEN_TITLE;
+			}
+			else if (screen == SCREEN_LOGIN) {
+				if (key == Keys::Up)   NextLoginField(-1);
+				if (key == Keys::Down || key == Keys::Tab) NextLoginField(1);
+				if (key == Keys::Left)  SetLoginMode(0);
+				if (key == Keys::Right) SetLoginMode(1);
+				if (key == Keys::Enter) {
+					if (loginFocus == FIELD_BUTTON || loginFocus == LastLoginField()) SubmitLogin();
+					else NextLoginField(1);
+				}
+			}
+			else if (screen == SCREEN_RANKING) {
+				if (key == Keys::Left || key == Keys::Right) rankingLevel = (rankingLevel + 1) % LEVEL_COUNT;
 				if (key == Keys::Enter || key == Keys::Escape) screen = SCREEN_TITLE;
 			}
 			else if (screen == SCREEN_SELECT) {
@@ -430,6 +627,27 @@ namespace BlastRunner {
 			if (screen == SCREEN_GAME && level.state == STATE_PLAYING) paused = true;
 		}
 
+		// typing on the login screen (KeyPress gives the character, not the key)
+		void Form1_KeyPress(Object^ sender, KeyPressEventArgs^ e)
+		{
+			if (screen != SCREEN_LOGIN || loginFocus == FIELD_BUTTON) return;
+			wchar_t c = e->KeyChar;
+			String^ text = FieldText(loginFocus);
+			if (c == L'\b') {                                   // Backspace
+				if (text->Length > 0) text = text->Substring(0, text->Length - 1);
+			} else if (c > L' ' && c <= L'~') {                  // visible ASCII, no spaces
+				int limit = (loginFocus == FIELD_NAME) ? MAX_NAME : MAX_PASSWORD;
+				if (text->Length < limit) text = String::Concat(text, gcnew String(c, 1));
+			} else {
+				return;
+			}
+			if (loginFocus == FIELD_NAME) inputName = text;
+			else if (loginFocus == FIELD_PASS) inputPass = text;
+			else inputConfirm = text;
+			loginMessage = "";
+			e->Handled = true;
+		}
+
 		void Form1_MouseMove(Object^ sender, MouseEventArgs^ e)
 		{
 			if (screen == SCREEN_TITLE)
@@ -452,8 +670,21 @@ namespace BlastRunner {
 					if (r.Contains(e->X, e->Y)) { ChooseMenu(i); return; }
 				}
 			}
-			else if (screen == SCREEN_CONTROLS) {
+			else if (screen == SCREEN_CONTROLS || screen == SCREEN_RANKING) {
 				screen = SCREEN_TITLE;
+			}
+			else if (screen == SCREEN_LOGIN) {
+				for (int m = 0; m < 2; m++) {
+					System::Drawing::Rectangle r = LoginTabRect(m);
+					if (r.Contains(e->X, e->Y)) { SetLoginMode(m); return; }
+				}
+				int fields = (loginMode == 0) ? 2 : 3;
+				for (int f = 0; f < fields; f++) {
+					System::Drawing::Rectangle r = LoginFieldRect(f);
+					if (r.Contains(e->X, e->Y)) { loginFocus = f; return; }
+				}
+				System::Drawing::Rectangle b = LoginButtonRect();
+				if (b.Contains(e->X, e->Y)) { loginFocus = FIELD_BUTTON; SubmitLogin(); }
 			}
 			else if (screen == SCREEN_SELECT) {
 				for (int n = 0; n < LEVEL_COUNT; n++) {
@@ -477,6 +708,8 @@ namespace BlastRunner {
 				if (screen == SCREEN_TITLE)    DrawTitle(g);
 				if (screen == SCREEN_CONTROLS) DrawControls(g);
 				if (screen == SCREEN_SELECT)   DrawLevelSelect(g);
+				if (screen == SCREEN_LOGIN)    DrawLogin(g);
+				if (screen == SCREEN_RANKING)  DrawRanking(g);
 				return;
 			}
 
@@ -817,6 +1050,78 @@ namespace BlastRunner {
 				hudFont, Brushes::Cyan, 10, (float)SCREEN_H - 58);
 		}
 
+		// =====================================================
+		// player pictures
+		// =====================================================
+		// load sprites\name; nullptr if the file is missing or broken
+		Bitmap^ LoadSprite(String^ name)
+		{
+			String^ path = System::IO::Path::Combine("sprites", name);
+			if (!System::IO::File::Exists(path)) return nullptr;
+			Bitmap^ b = nullptr;
+			try {
+				Bitmap^ fromFile = gcnew Bitmap(path);
+				b = gcnew Bitmap(fromFile);   // copy it, so the file is not kept locked
+				delete fromFile;
+			}
+			catch (Exception^) {
+				return nullptr;
+			}
+			// a picture without transparency (e.g. drawn in Paint):
+			// the color of the top-left pixel becomes transparent
+			Color corner = b->GetPixel(0, 0);
+			if (corner.A == 255) b->MakeTransparent(corner);
+			return b;
+		}
+
+		Bitmap^ Mirror(Bitmap^ b)
+		{
+			if (b == nullptr) return nullptr;
+			Bitmap^ m = gcnew Bitmap(b);
+			m->RotateFlip(RotateFlipType::RotateNoneFlipX);
+			return m;
+		}
+
+		void LoadPlayerSprites()
+		{
+			idleRight = LoadSprite("player_idle.png");
+			jumpRight = LoadSprite("player_jump.png");
+			runRight = gcnew array<Bitmap^>(MAX_RUN_FRAMES);
+			runLeft = gcnew array<Bitmap^>(MAX_RUN_FRAMES);
+			runCount = 0;
+			for (int i = 1; i <= MAX_RUN_FRAMES; i++) {
+				Bitmap^ b = LoadSprite(String::Format("player_run{0}.png", i));
+				if (b != nullptr) runRight[runCount++] = b;
+			}
+			// missing pictures borrow another one
+			if (idleRight == nullptr && runCount > 0) idleRight = runRight[0];
+			if (jumpRight == nullptr) jumpRight = idleRight;
+
+			idleLeft = Mirror(idleRight);
+			jumpLeft = Mirror(jumpRight);
+			for (int i = 0; i < runCount; i++) runLeft[i] = Mirror(runRight[i]);
+
+			array<String^>^ gunFiles = gcnew array<String^> { "gun_pistol.png", "gun_shotgun.png", "gun_mg.png" };
+			gunRight = gcnew array<Bitmap^>(WEAPON_COUNT);
+			gunLeft = gcnew array<Bitmap^>(WEAPON_COUNT);
+			for (int i = 0; i < WEAPON_COUNT; i++) {
+				gunRight[i] = LoadSprite(gunFiles[i]);
+				gunLeft[i] = Mirror(gunRight[i]);
+			}
+		}
+
+		// which picture to show now: jumping, running (4 frames) or standing
+		Bitmap^ PlayerFrame()
+		{
+			bool right = (player.facing == 1);
+			if (!player.onGround) return right ? jumpRight : jumpLeft;
+			if (player.vx != 0 && runCount > 0) {
+				int k = (frameCount / 4) % runCount;    // a new frame every 4 updates
+				return right ? runRight[k] : runLeft[k];
+			}
+			return right ? idleRight : idleLeft;
+		}
+
 		void DrawPlayer(Graphics^ g)
 		{
 			// flash while invincible
@@ -825,11 +1130,48 @@ namespace BlastRunner {
 
 			int x = (int)(player.x - cameraX);
 			int y = (int)player.y;
+			bool right = (player.facing == 1);
+
+			Bitmap^ img = PlayerFrame();
+			if (img == nullptr) {
+				DrawPlayerShapes(g, x, y);   // no pictures: the old drawing
+				return;
+			}
+
+			// the 32 x 32 picture is centered on the 24 x 30 hit box, feet at the bottom
+			int sx = x + (PLAYER_W - SPRITE_SIZE) / 2;
+			int sy = y + PLAYER_H - SPRITE_SIZE;
+			// small pixel art stays sharp; bigger pictures are scaled down smoothly
+			g->InterpolationMode = (img->Width <= SPRITE_SIZE)
+				? System::Drawing::Drawing2D::InterpolationMode::NearestNeighbor
+				: System::Drawing::Drawing2D::InterpolationMode::HighQualityBicubic;
+			g->PixelOffsetMode = System::Drawing::Drawing2D::PixelOffsetMode::Half;
+
+			// gun first, so the hand is drawn over its grip
+			Bitmap^ gun = right ? gunRight[weapons.current] : gunLeft[weapons.current];
+			if (gun != nullptr) {
+				int gx = right ? sx + HAND_X : sx + SPRITE_SIZE - HAND_X - gun->Width;
+				g->DrawImage(gun, gx, sy + HAND_Y - gun->Height / 2, gun->Width, gun->Height);
+			}
+			g->DrawImage(img, sx, sy, SPRITE_SIZE, SPRITE_SIZE);
+			if (gun == nullptr) DrawGunShape(g, x, y);
+
+			g->InterpolationMode = System::Drawing::Drawing2D::InterpolationMode::Default;
+			g->PixelOffsetMode = System::Drawing::Drawing2D::PixelOffsetMode::Default;
+		}
+
+		// the old drawing, used when there are no pictures
+		void DrawPlayerShapes(Graphics^ g, int x, int y)
+		{
 			g->FillRectangle(Brushes::RoyalBlue, x, y, PLAYER_W, PLAYER_H);       // body
 			g->FillRectangle(Brushes::PeachPuff, x + 3, y + 2, PLAYER_W - 6, 10);  // face
 			int eyeX = (player.facing == 1) ? x + PLAYER_W - 9 : x + 5;
 			g->FillRectangle(Brushes::Black, eyeX, y + 5, 3, 3);                 // eye
+			DrawGunShape(g, x, y);
+		}
 
+		void DrawGunShape(Graphics^ g, int x, int y)
+		{
 			int gunLen = (weapons.current == PISTOL) ? 10 : 16;
 			int gunX = (player.facing == 1) ? x + PLAYER_W : x - gunLen;
 			Brush^ gunColor = Brushes::DimGray;
@@ -943,7 +1285,7 @@ namespace BlastRunner {
 				DrawCenterText(g, String::Format("Rank {0}", lastRank), hudFont, Brushes::Gold, 170);
 
 			// leaderboard (kept sorted with insertion sort)
-			DrawCenterText(g, "TOP 5", hudFont, Brushes::LightGray, 210);
+			DrawCenterText(g, "YOUR TOP 5", hudFont, Brushes::LightGray, 210);
 			for (int k = 0; k < TOP_TIMES; k++) {
 				float t = progress.times[currentLevel][k];
 				String^ line = (t > 0) ? String::Format("{0}.   {1:F1} s", k + 1, t)
@@ -951,7 +1293,15 @@ namespace BlastRunner {
 				Brush^ b = (k + 1 == lastRank) ? Brushes::Yellow : Brushes::White;
 				DrawCenterText(g, line, hudFont, b, 235.0f + k * 24);
 			}
-			DrawCenterText(g, "Enter: level select", hudFont, Brushes::White, 380);
+
+			// rank among all accounts on this computer
+			int players = 0;
+			for (int i = 0; i < accountCount; i++)
+				if (accounts[i].best[currentLevel] > 0) players++;
+			if (lastWorldRank > 0)
+				DrawCenterText(g, String::Format("Ranking: {0} of {1} players", lastWorldRank, players),
+					hudFont, Brushes::Gold, 362);
+			DrawCenterText(g, "Enter: level select", hudFont, Brushes::White, 400);
 		}
 
 		// =====================================================
@@ -974,14 +1324,71 @@ namespace BlastRunner {
 
 		void DrawTitle(Graphics^ g)
 		{
-			DrawCenterText(g, "BLAST RUNNER", titleFont, Brushes::Gold, 80);
-			DrawCenterText(g, "A Run-and-Gun Platformer", hudFont, Brushes::White, 160);
+			DrawCenterText(g, "BLAST RUNNER", titleFont, Brushes::Gold, 60);
+			DrawCenterText(g, "A Run-and-Gun Platformer", hudFont, Brushes::White, 140);
+			if (currentAccount >= 0)
+				DrawText(g, String::Format("Player: {0}", gcnew String(accounts[currentAccount].name)),
+					hudFont, Brushes::Yellow, 10, 10);
 
 			for (int i = 0; i < MENU_COUNT; i++)
 				DrawButton(g, MenuRect(i), menuNames[i], i == menuIndex);
 
 			if ((frameCount / 15) % 2 == 0)   // blink about twice a second
-				DrawCenterText(g, "Up/Down: choose    Enter or click: select", hudFont, Brushes::LightGray, 435);
+				DrawCenterText(g, "Up/Down: choose    Enter or click: select", hudFont, Brushes::LightGray, 448);
+		}
+
+		void DrawLogin(Graphics^ g)
+		{
+			DrawCenterText(g, "BLAST RUNNER", titleFont, Brushes::Gold, 30);
+			DrawButton(g, LoginTabRect(0), "LOG IN", loginMode == 0);
+			DrawButton(g, LoginTabRect(1), "CREATE ACCOUNT", loginMode == 1);
+
+			array<String^>^ labels = gcnew array<String^> { "NAME", "PASSWORD", "CONFIRM" };
+			int fields = (loginMode == 0) ? 2 : 3;
+			for (int f = 0; f < fields; f++) {
+				System::Drawing::Rectangle r = LoginFieldRect(f);
+				DrawText(g, labels[f], hudFont, Brushes::White, (float)r.X - 140, (float)r.Y + 7);
+				g->FillRectangle(Brushes::White, r);
+				g->DrawRectangle((f == loginFocus) ? goldPen : Pens::Gray, r);
+				// the password is shown as *****
+				String^ shown = (f == FIELD_NAME) ? inputName : gcnew String(L'*', FieldText(f)->Length);
+				if (f == loginFocus && (frameCount / 15) % 2 == 0) shown = String::Concat(shown, "|");
+				g->DrawString(shown, hudFont, Brushes::Black, (float)r.X + 8, (float)r.Y + 7);
+			}
+			DrawButton(g, LoginButtonRect(), (loginMode == 0) ? "LOG IN" : "CREATE", loginFocus == FIELD_BUTTON);
+
+			if (loginMessage->Length > 0)
+				DrawCenterText(g, loginMessage, hudFont, loginError ? Brushes::OrangeRed : Brushes::LightGreen, 405);
+			DrawCenterText(g, "Up/Down: field   Left/Right: log in / create   Enter: OK",
+				hudFont, Brushes::LightGray, 448);
+		}
+
+		void DrawRanking(Graphics^ g)
+		{
+			DrawCenterText(g, "RANKING", bigFont, Brushes::Gold, 25);
+			DrawCenterText(g, String::Format("<   LEVEL {0}   >", rankingLevel + 1), hudFont, Brushes::White, 80);
+
+			// best time of every account, sorted with insertion sort (account.cpp)
+			int order[RANK_ROWS];
+			int n = BuildRanking(rankingLevel, order, RANK_ROWS);
+			if (n == 0)
+				DrawCenterText(g, "No times yet. Be the first!", hudFont, Brushes::LightGray, 200);
+			for (int k = 0; k < n; k++) {
+				Account* a = &accounts[order[k]];
+				float y = 118.0f + k * 28;
+				Brush^ b = (order[k] == currentAccount) ? Brushes::Yellow : Brushes::White;
+				DrawText(g, String::Format("{0}.", k + 1), hudFont, b, 240, y);
+				DrawText(g, gcnew String(a->name), hudFont, b, 290, y);
+				DrawText(g, String::Format("{0:F1} s", a->best[rankingLevel]), hudFont, b, 480, y);
+			}
+
+			int mine = RankOf(currentAccount, rankingLevel);
+			if (mine > 0)
+				DrawCenterText(g, String::Format("Your rank: {0}   ({1:F1} s)", mine,
+					accounts[currentAccount].best[rankingLevel]), hudFont, Brushes::Yellow, 405);
+			else
+				DrawCenterText(g, "You have not cleared this level yet.", hudFont, Brushes::LightGray, 405);
+			DrawCenterText(g, "Left/Right: level     Esc or click: back", hudFont, Brushes::LightGray, 448);
 		}
 
 		void DrawControls(Graphics^ g)
